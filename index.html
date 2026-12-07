@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#101820">
-<title>先行施工物・施工図照合システム v0.6.2</title>
+<title>先行施工物・施工図照合システム v0.6.3</title>
 <style>
 :root{color-scheme:dark;--bg:#101820;--panel:#1b2935;--line:#354655;--accent:#36c6b0;--txt:#f3f6f8;--muted:#aebbc5}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font-family:system-ui,-apple-system,sans-serif}
@@ -18,9 +18,9 @@ input[type=range]{width:100%}.hidden{display:none!important}
 </style>
 </head>
 <body>
-<header><div><b>先行施工物・施工図照合 <span style="color:var(--accent)">v0.6.2</span></b><div class="small">基準点タップ・縮尺・回転の修正版</div></div><span id="status" class="small">準備完了</span></header>
+<header><div><b>先行施工物・施工図照合 <span style="color:var(--accent)">v0.6.3</span></b><div class="small">基準点タップ・縮尺・回転の修正版</div></div><span id="status" class="small">準備完了</span></header>
 <div class="stage" id="stage">
- <video id="video" autoplay playsinline muted></video>
+ <video id="video" autoplay playsinline muted></video><canvas id="freeze" style="position:absolute;inset:0;width:100%;height:100%;display:none;pointer-events:none"></canvas>
  <canvas id="pdfLayer"></canvas><svg id="markerLayer"></svg>
  <div id="empty" class="small" style="position:absolute;inset:0;display:grid;place-items:center;text-align:center;pointer-events:none">①カメラ開始　②PDF読込<br>③2点基準合わせ</div>
 </div>
@@ -29,12 +29,12 @@ input[type=range]{width:100%}.hidden{display:none!important}
  <input id="pdfInput" class="hidden" type="file" accept="application/pdf">
 </div>
 <div class="bar">
- <button class="primary" id="alignBtn">2点基準合わせ</button><button id="unlockBtn" disabled>位置ロック解除</button>
+ <button class="primary" id="alignBtn">2点基準合わせ</button><button id="cancelAlign">基準合わせ取消</button><button id="unlockBtn" disabled>位置ロック解除</button>
  <button id="minusBtn">縮小</button><button id="plusBtn">拡大</button><button id="leftBtn">↶ 回転</button><button id="rightBtn">↷ 回転</button><button id="centerBtn">中央に戻す</button>
 </div>
 <div class="card">
- <div id="hint">図面A → 現地A → 図面B → 現地B の順にタップします。</div>
- <div class="small">図面上の基準点はPDFの描画範囲内をタップしてください。現地側はカメラ映像上の同じ点をタップします。2点はできるだけ離してください。タップ位置は色付きの丸で表示します。</div>
+ <div id="hint">図面A → 図面B → 現地A → 現地B の順にタップします。</div>
+ <div class="small">図面A・Bを先に選びます。次に静止したカメラ映像で現地A・Bを選びます。2点はできるだけ離してください。タップ位置は色付きの丸で表示します。</div>
  <label class="small">図面透過率 <span id="opVal">58%</span><input id="opacity" type="range" min="5" max="95" value="58"></label>
  <div class="bar"><button id="prevBtn">前ページ</button><span id="pageLabel" class="small">PDF未読込</span><button id="nextBtn">次ページ</button></div>
 </div>
@@ -55,6 +55,7 @@ input[type=range]{width:100%}.hidden{display:none!important}
 (()=>{'use strict';
 const $=id=>document.getElementById(id),stage=$('stage'),video=$('video'),canvas=$('pdfLayer'),ctx=canvas.getContext('2d'),svg=$('markerLayer');
 let stream=null,facing='environment',pdf=null,page=1,baseW=0,baseH=0,scale=1,rotation=0,x=0,y=0,locked=false,phase=0;
+let gesture=null; const freeze=$("freeze");
 let aPdf=null,aScreen=null,bPdf=null,bScreen=null,pinMode=false,drag=null;
 let pins=JSON.parse(localStorage.getItem('sc062_pins')||'[]');
 if(window.pdfjsLib)pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
@@ -64,39 +65,74 @@ $('cameraBtn').onclick=startCamera;$('flipBtn').onclick=()=>{facing=facing==='en
 $('pdfBtn').onclick=()=>$('pdfInput').click();
 $('pdfInput').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{pdf=await pdfjsLib.getDocument({data:await f.arrayBuffer()}).promise;page=1;await renderPage();$('empty').classList.add('hidden');say('PDF読込完了')}catch(err){alert('PDF読込エラー：'+err.message)}};
 async function renderPage(){if(!pdf)return;const p=await pdf.getPage(page),vp=p.getViewport({scale:1.5});canvas.width=Math.round(vp.width);canvas.height=Math.round(vp.height);await p.render({canvasContext:ctx,viewport:vp}).promise;
-const w=stage.clientWidth,h=stage.clientHeight,fit=Math.min(w*.88/canvas.width,h*.88/canvas.height);baseW=canvas.width*fit;baseH=canvas.height*fit;scale=1;rotation=0;x=w/2;y=h/2;locked=false;phase=0;apply();draw();$('pageLabel').textContent=`${page} / ${pdf.numPages}`;update()}
-function apply(){canvas.style.width=baseW+'px';canvas.style.height=baseH+'px';canvas.style.left=x+'px';canvas.style.top=y+'px';canvas.style.transform=`translate(-50%,-50%) scale(${scale}) rotate(${rotation}deg)`;canvas.style.opacity=+$('opacity').value/100;$('opVal').textContent=$('opacity').value+'%'}
+const w=stage.clientWidth,h=stage.clientHeight,fit=Math.min(w*.88/canvas.width,h*.88/canvas.height);baseW=canvas.width*fit;baseH=canvas.height*fit;scale=1;rotation=0;x=w/2;y=h/2;locked=false;phase=0;aPdf=aScreen=bPdf=bScreen=null;freeze.style.display='none';apply();draw();$('pageLabel').textContent=`${page} / ${pdf.numPages}`;update()}
+function apply(){canvas.style.width=baseW+'px';canvas.style.height=baseH+'px';canvas.style.left=x+'px';canvas.style.top=y+'px';canvas.style.transform=`translate(-50%,-50%) scale(${scale}) rotate(${rotation}deg)`;canvas.style.opacity=(phase===3||phase===4)?0:(phase===1||phase===2)?1:+$('opacity').value/100;$('opVal').textContent=$('opacity').value+'%'}
 $('opacity').oninput=apply;
 $('prevBtn').onclick=()=>{if(pdf&&page>1){page--;renderPage()}};$('nextBtn').onclick=()=>{if(pdf&&page<pdf.numPages){page++;renderPage()}};
-$('plusBtn').onclick=()=>{if(!locked){scale=Math.min(8,scale*1.12);apply();draw()}};$('minusBtn').onclick=()=>{if(!locked){scale=Math.max(.1,scale/1.12);apply();draw()}};
-$('leftBtn').onclick=()=>{if(!locked){rotation-=1;apply();draw()}};$('rightBtn').onclick=()=>{if(!locked){rotation+=1;apply();draw()}};
-$('centerBtn').onclick=()=>{if(!locked){x=stage.clientWidth/2;y=stage.clientHeight/2;scale=1;rotation=0;apply();draw()}};
+$('plusBtn').onclick=()=>{if(!locked&&phase<3){scale=Math.min(8,scale*1.12);apply();draw()}};$('minusBtn').onclick=()=>{if(!locked&&phase<3){scale=Math.max(.1,scale/1.12);apply();draw()}};
+$('leftBtn').onclick=()=>{if(!locked&&phase<3){rotation-=1;apply();draw()}};$('rightBtn').onclick=()=>{if(!locked&&phase<3){rotation+=1;apply();draw()}};
+$('centerBtn').onclick=()=>{if(!locked&&phase<3){x=stage.clientWidth/2;y=stage.clientHeight/2;scale=1;rotation=0;apply();draw()}};
 function screenPoint(e){const r=stage.getBoundingClientRect();return{x:e.clientX-r.left-stage.clientLeft,y:e.clientY-r.top-stage.clientTop}}
 function inverse(p){const rad=-rotation*Math.PI/180,dx=(p.x-x)/scale,dy=(p.y-y)/scale;return{x:baseW/2+dx*Math.cos(rad)-dy*Math.sin(rad),y:baseH/2+dx*Math.sin(rad)+dy*Math.cos(rad)}}
 function forward(q){const rad=rotation*Math.PI/180,dx=q.x-baseW/2,dy=q.y-baseH/2;return{x:x+scale*(dx*Math.cos(rad)-dy*Math.sin(rad)),y:y+scale*(dx*Math.sin(rad)+dy*Math.cos(rad))}}
 function insidePdf(q){return q.x>=0&&q.y>=0&&q.x<=baseW&&q.y<=baseH}
-function update(){const texts=['① 図面上の基準点Aをタップ','② カメラ映像上の同じ基準点Aをタップ','③ 図面上でAから離れた基準点Bをタップ','④ カメラ映像上の同じ基準点Bをタップ'];$('hint').textContent=phase?texts[phase-1]:(locked?'位置合わせ完了。必要ならロック解除してください。':'図面A → 現地A → 図面B → 現地B の順にタップします。');$('alignBtn').disabled=!pdf||!stream||phase>0;$('alignBtn').textContent=phase?'基準点選択中':'2点基準合わせ';$('unlockBtn').disabled=!locked}
-$('alignBtn').onclick=()=>{if(!pdf||!stream){alert('先にカメラとPDFを準備してください');return}locked=false;phase=1;aPdf=aScreen=bPdf=bScreen=null;draw();update();say('図面上のAを選択')};
-$('unlockBtn').onclick=()=>{locked=false;phase=0;update();say('ロック解除')};
+function update(){
+const texts=['① 図面Aをタップ（ドラッグで移動）','② 図面Bをタップ（移動・拡大可能）','③ 静止映像で現地Aをタップ','④ 同じ静止映像で現地Bをタップ'];
+$('hint').textContent=phase?texts[phase-1]:(locked?'静止映像で位置合わせ完了。端末を動かす場合は再調整してください。':'図面A → 図面B → 現地A → 現地B');
+$('alignBtn').disabled=!pdf||!stream||phase>0;$('unlockBtn').disabled=!locked;
+$('cancelAlign').disabled=!phase&&!locked;
+['plusBtn','minusBtn','leftBtn','rightBtn','centerBtn'].forEach(id=>$(id).disabled=locked||phase>=3);
+['pdfBtn','prevBtn','nextBtn','flipBtn','cameraBtn'].forEach(id=>$(id).disabled=phase>0);
+apply();
+}
+function resetAlign(){phase=0;locked=false;gesture=null;aPdf=aScreen=bPdf=bScreen=null;freeze.style.display='none';draw();update()}
+$('cancelAlign').onclick=resetAlign;$('unlockBtn').onclick=resetAlign;
+$('alignBtn').onclick=()=>{if(!pdf||!stream||!video.videoWidth)return;resetAlign();pinMode=false;phase=1;update();draw()};
+function freezeFrame(){
+const w=stage.clientWidth,h=stage.clientHeight,vw=video.videoWidth,vh=video.videoHeight;
+if(!vw||!vh)return false;
+freeze.width=w;freeze.height=h;
+const k=Math.max(w/vw,h/vh);
+freeze.getContext('2d').drawImage(video,(w-vw*k)/2,(h-vh*k)/2,vw*k,vh*k);
+freeze.style.display='block';return true;
+}
 function finish(){const vx=bPdf.x-aPdf.x,vy=bPdf.y-aPdf.y,wx=bScreen.x-aScreen.x,wy=bScreen.y-aScreen.y,dl=Math.hypot(vx,vy),dt=Math.hypot(wx,wy);
-if(dl<30||dt<30){alert('基準点が近すぎます。AとBを十分に離して選び直してください');phase=1;aPdf=aScreen=bPdf=bScreen=null;draw();update();return}
-const nextScale=dt/dl;if(!Number.isFinite(nextScale)||nextScale<.03||nextScale>30){alert('縮尺計算が不安定です。2点を離して選び直してください');phase=1;aPdf=aScreen=bPdf=bScreen=null;draw();update();return}
+if(dl*scale<20||dt<20){alert('基準点が近すぎます。AとBを十分に離して選び直してください');resetAlign();return}
+const nextScale=dt/dl;if(!Number.isFinite(nextScale)||nextScale<.03||nextScale>30){alert('縮尺計算が不安定です。2点を離して選び直してください');resetAlign();return}
 scale=nextScale;rotation=(Math.atan2(wy,wx)-Math.atan2(vy,vx))*180/Math.PI;
 const rad=rotation*Math.PI/180,dx=aPdf.x-baseW/2,dy=aPdf.y-baseH/2;
 x=aScreen.x-scale*(dx*Math.cos(rad)-dy*Math.sin(rad));y=aScreen.y-scale*(dx*Math.sin(rad)+dy*Math.cos(rad));
-phase=0;locked=true;apply();draw();update();say('2点基準合わせ完了')}
-stage.addEventListener('pointerdown',e=>{const p=screenPoint(e),q=inverse(p);
-if(phase){e.preventDefault();e.stopPropagation();
-if(phase===1||phase===3){if(!insidePdf(q)){say('図面の表示範囲内をタップしてください');return}if(phase===1)aPdf=q;else bPdf=q}
-else if(phase===2)aScreen=p;else if(phase===4)bScreen=p;
-phase++;if(phase===5){finish();return}draw();update();say(`基準点 ${phase}/4 を選択`);return}
-if(pinMode){if(!insidePdf(q)){say('図面の表示範囲内をタップしてください');return}pins.push({page,u:q.x/baseW,v:q.y/baseH,label:$('pinName').value.trim()});pinMode=false;save();draw();say('マーカー登録完了');return}
-if(locked)return;
-if(e.target===canvas||e.target===svg){drag={id:e.pointerId,p,ox:x,oy:y};stage.setPointerCapture(e.pointerId)}
+phase=0;locked=true;apply();draw();update();say('自動縮尺 '+scale.toFixed(3)+'倍・位置合わせ完了')}
+function choose(p){
+const q=inverse(p);
+if(phase===1||phase===2){
+if(!insidePdf(q)){say('図面内を選択してください');return}
+if(phase===1){aPdf=q;phase=2}
+else {if(!freezeFrame()){say('カメラ映像がありません');return}bPdf=q;phase=3}
+}else if(phase===3){aScreen=p;phase=4}
+else if(phase===4){bScreen=p;finish();return}
+else if(pinMode){if(!insidePdf(q))return;pins.push({page,u:q.x/baseW,v:q.y/baseH,label:$('pinName').value.trim()});pinMode=false;save()}
+update();draw();
+}
+stage.addEventListener('pointerdown',e=>{
+if(!e.isPrimary||gesture)return;
+if(!phase&&!pinMode&&locked)return;
+const p=screenPoint(e);gesture={id:e.pointerId,p,ox:x,oy:y,moved:false};
+stage.setPointerCapture(e.pointerId);e.preventDefault();
 });
-stage.addEventListener('pointermove',e=>{if(!drag||drag.id!==e.pointerId)return;const p=screenPoint(e);x=drag.ox+p.x-drag.p.x;y=drag.oy+p.y-drag.p.y;apply();draw()});
-['pointerup','pointercancel'].forEach(n=>stage.addEventListener(n,e=>{if(drag&&drag.id===e.pointerId)drag=null}));
-function draw(){svg.innerHTML='';const marks=[['A',aPdf?forward(aPdf):null,'#35d7ff'],['A',aScreen,'#ff9f43'],['B',bPdf?forward(bPdf):null,'#35d7ff'],['B',bScreen,'#ff9f43']];
+stage.addEventListener('pointermove',e=>{
+if(!gesture||gesture.id!==e.pointerId)return;
+const p=screenPoint(e),dx=p.x-gesture.p.x,dy=p.y-gesture.p.y;
+if(Math.hypot(dx,dy)>6)gesture.moved=true;
+if(gesture.moved&&phase<3&&!pinMode&&!locked){x=gesture.ox+dx;y=gesture.oy+dy;apply();draw()}
+});
+stage.addEventListener('pointerup',e=>{
+if(!gesture||gesture.id!==e.pointerId)return;
+const g=gesture;gesture=null;
+if(!g.moved&&Math.hypot(screenPoint(e).x-g.p.x,screenPoint(e).y-g.p.y)<=6)choose(screenPoint(e));
+});
+stage.addEventListener('pointercancel',()=>gesture=null);
+function draw(){svg.innerHTML='';const marks=[['A',aPdf&&(phase<3||locked)?forward(aPdf):null,'#35d7ff'],['A',aScreen,'#ff9f43'],['B',bPdf&&(phase<3||locked)?forward(bPdf):null,'#35d7ff'],['B',bScreen,'#ff9f43']];
 marks.forEach(([t,p,c])=>{if(!p)return;const z=document.createElementNS('http://www.w3.org/2000/svg','circle');z.setAttribute('cx',p.x);z.setAttribute('cy',p.y);z.setAttribute('r',10);z.setAttribute('fill','none');z.setAttribute('stroke',c);z.setAttribute('stroke-width',3);svg.append(z);const tx=document.createElementNS('http://www.w3.org/2000/svg','text');tx.setAttribute('x',p.x+12);tx.setAttribute('y',p.y-10);tx.setAttribute('fill',c);tx.setAttribute('font-size',14);tx.setAttribute('stroke','#101820');tx.setAttribute('stroke-width',3);tx.setAttribute('paint-order','stroke');tx.textContent=t;svg.append(tx)});
 pins.filter(z=>z.page===page).forEach((z,i)=>{const p=forward({x:z.u*baseW,y:z.v*baseH}),c=document.createElementNS('http://www.w3.org/2000/svg','circle');c.setAttribute('cx',p.x);c.setAttribute('cy',p.y);c.setAttribute('r',12);c.setAttribute('fill','#f5bd35');c.setAttribute('stroke','white');c.setAttribute('stroke-width',2);svg.append(c);const t=document.createElementNS('http://www.w3.org/2000/svg','text');t.setAttribute('x',p.x);t.setAttribute('y',p.y+4);t.setAttribute('text-anchor','middle');t.setAttribute('font-size',11);t.setAttribute('fill','#101820');t.textContent=i+1;svg.append(t)});
 $('pinList').textContent=pins.length?pins.map((z,i)=>`${i+1}. ${z.label||'名称なし'}（${z.page}ページ）`).join(' / '):'登録なし'}
@@ -104,7 +140,7 @@ $('addPinBtn').onclick=()=>{if(!pdf){alert('PDFを読み込んでください');
 $('clearPinsBtn').onclick=()=>{if(confirm('全マーカーを削除しますか？')){pins=[];save();draw()}};
 $('exportBtn').onclick=()=>{const a=document.createElement('a'),u=URL.createObjectURL(new Blob([JSON.stringify({pins},null,2)],{type:'application/json'}));a.href=u;a.download='sekou-check-pins.json';a.click();URL.revokeObjectURL(u)};
 $('importBtn').onclick=()=>$('jsonInput').click();$('jsonInput').onchange=async e=>{try{const d=JSON.parse(await e.target.files[0].text());pins=d.pins||[];save();draw();alert('読み込みました')}catch(err){alert('JSONを読み込めません：'+err.message)}};
-window.addEventListener('resize',()=>{if(pdf)renderPage()});update();draw();
+let lastW=stage.clientWidth,lastH=stage.clientHeight;new ResizeObserver(()=>{if(stage.clientWidth===lastW&&stage.clientHeight===lastH)return;lastW=stage.clientWidth;lastH=stage.clientHeight;if(pdf){resetAlign();renderPage()}}).observe(stage);update();draw();
 })();
 </script>
 </body></html>
